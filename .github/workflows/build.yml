@@ -20,12 +20,14 @@ jobs:
           flutter create --org com.example --project-name rickshaw app
           cp main.dart firebase_options.dart app/lib/
           cd app
-          flutter pub add firebase_core firebase_auth cloud_firestore geolocator flutter_map latlong2
+          flutter pub add firebase_core firebase_auth cloud_firestore geolocator flutter_map latlong2 flutter_background_service
           P=""
-          for n in INTERNET ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION FOREGROUND_SERVICE FOREGROUND_SERVICE_LOCATION WAKE_LOCK; do
+          for n in INTERNET ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION ACCESS_BACKGROUND_LOCATION FOREGROUND_SERVICE FOREGROUND_SERVICE_LOCATION POST_NOTIFICATIONS RECEIVE_BOOT_COMPLETED WAKE_LOCK; do
             P="$P<uses-permission android:name=\"android.permission.$n\"/>\n    "
           done
+          sed -i 's|<manifest |<manifest xmlns:tools="http://schemas.android.com/tools" |' android/app/src/main/AndroidManifest.xml
           sed -i "s|<application|$P<application|" android/app/src/main/AndroidManifest.xml
+          sed -i 's|</application>|    <service android:name="id.flutter.flutter_background_service.BackgroundService" android:foregroundServiceType="location" android:exported="true" tools:replace="android:exported"/>\n    </application>|' android/app/src/main/AndroidManifest.xml
       - name: APK
         run: cd app && flutter build apk --release
       - uses: actions/upload-artifact@v4
