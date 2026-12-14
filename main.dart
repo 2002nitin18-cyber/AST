@@ -1,9 +1,11 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
+import 'dart:ui';
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
@@ -13,9 +15,77 @@ final db = FirebaseFirestore.instance;
 final auth = FirebaseAuth.instance;
 const joinCode = 'shyambaba';
 
+bool get isAndroidApp => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+Future<void> initBackgroundService() async {
+  if (!isAndroidApp) return;
+  final service = FlutterBackgroundService();
+  await service.configure(
+    androidConfiguration: AndroidConfiguration(
+      onStart: onStart,
+      autoStart: false,
+      autoStartOnBoot: true,
+      isForegroundMode: true,
+      initialNotificationTitle: 'Rickshaw Tracker chalu hai',
+      initialNotificationContent: 'Location share ho rahi hai (band karne ke liye OFF dabao)',
+      foregroundServiceTypes: [AndroidForegroundType.location],
+    ),
+    iosConfiguration: IosConfiguration(autoStart: false),
+  );
+}
+
+@pragma('vm:entry-point')
+void onStart(ServiceInstance service) async {
+  DartPluginRegistrant.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+
+  final user = FirebaseAuth.instance.currentUser;
+  if (user == null) {
+    await service.stopSelf();
+    return;
+  }
+
+  final doc = FirebaseFirestore.instance.doc('drivers/${user.uid}');
+  final dn = user.displayName?.trim() ?? '';
+  final driverName = dn.isNotEmpty ? dn : (user.email?.split('@').first ?? 'Driver');
+
+  void savePos(Position pos) {
+    doc.set({
+      'name': driverName,
+      'active': true,
+      'lat': pos.latitude,
+      'lng': pos.longitude,
+      'time': FieldValue.serverTimestamp(),
+    });
+  }
+
+  StreamSubscription<Position>? sub;
+
+  service.on('stop').listen((_) async {
+    await sub?.cancel();
+    await doc.set({'active': false});
+    await service.stopSelf();
+  });
+
+  try {
+    final first = await Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
+    );
+    savePos(first);
+  } catch (_) {}
+
+  sub = Geolocator.getPositionStream(
+    locationSettings: const LocationSettings(
+      accuracy: LocationAccuracy.high,
+      distanceFilter: 10,
+    ),
+  ).listen(savePos, onError: (_) {});
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  await initBackgroundService();
   runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
     theme: ThemeData(colorSchemeSeed: const Color(0xFF0B6E4F)),
@@ -186,6 +256,7 @@ class Driver extends StatefulWidget {
 
 class _DriverState extends State<Driver> {
   StreamSubscription<Position>? sub;
+  bool on = false;
   bool busy = false;
   String message = '';
   late final doc = db.doc('drivers/${widget.user.uid}');
@@ -194,6 +265,18 @@ class _DriverState extends State<Driver> {
     final dn = auth.currentUser?.displayName?.trim() ?? widget.user.displayName?.trim() ?? '';
     if (dn.isNotEmpty) return dn;
     return widget.user.email?.split('@').first ?? 'Driver';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _checkRunning();
+  }
+
+  Future<void> _checkRunning() async {
+    if (!isAndroidApp) return;
+    final running = await FlutterBackgroundService().isRunning();
+    if (mounted) setState(() => on = running);
   }
 
   Future<void> start() async {
@@ -212,27 +295,18 @@ class _DriverState extends State<Driver> {
       return;
     }
 
-    final LocationSettings settings = defaultTargetPlatform == TargetPlatform.android
-        ? AndroidSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 10,
-            foregroundNotificationConfig: const ForegroundNotificationConfig(
-              notificationTitle: 'Location chalu hai',
-              notificationText: 'Band karne ke liye app mein OFF dabao',
-              enableWakeLock: true,
-              setOngoing: true,
-            ),
-          )
-        : AppleSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 10,
-            activityType: ActivityType.automotiveNavigation,
-            allowBackgroundLocationUpdates: true,
-            showBackgroundLocationIndicator: true,
-            pauseLocationUpdatesAutomatically: false,
-          );
+    if (isAndroidApp) {
+      await FlutterBackgroundService().startService();
+      if (mounted) setState(() { on = true; busy = false; });
+      return;
+    }
 
-    sub = Geolocator.getPositionStream(locationSettings: settings).listen(
+    sub = Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 10,
+      ),
+    ).listen(
       (pos) => doc.set({
         'name': driverName,
         'active': true,
@@ -245,19 +319,40 @@ class _DriverState extends State<Driver> {
         if (mounted) setState(() => message = 'Location band ho gayi. Dobara START dabao.');
       },
     );
-    setState(() => busy = false);
+    setState(() { on = true; busy = false; });
   }
 
-  void stop() {
-    sub?.cancel();
-    sub = null;
-    doc.set({'active': false});
-    if (mounted) setState(() {});
+  Future<void> stop() async {
+    if (isAndroidApp) {
+      FlutterBackgroundService().invoke('stop');
+    } else {
+      await sub?.cancel();
+      sub = null;
+      await doc.set({'active': false});
+    }
+    if (mounted) setState(() => on = false);
+  }
+
+  Future<void> confirmLogout() async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Logout karein?'),
+        content: const Text('Logout karne par dobara Email aur Password daalna padega.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Nahi')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Haan, Logout')),
+        ],
+      ),
+    );
+    if (yes == true) {
+      await stop();
+      await auth.signOut();
+    }
   }
 
   @override
   Widget build(BuildContext c) {
-    final on = sub != null;
     return Scaffold(
       body: Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -275,7 +370,7 @@ class _DriverState extends State<Driver> {
           Text(message.isNotEmpty ? message : (on ? 'Location share ho rahi hai' : 'Location band hai')),
           const SizedBox(height: 24),
           Text(driverName, style: const TextStyle(color: Colors.grey, fontSize: 13)),
-          TextButton(onPressed: () => auth.signOut(), child: const Text('Logout')),
+          TextButton(onPressed: confirmLogout, child: const Text('Logout')),
         ]),
       ),
     );
