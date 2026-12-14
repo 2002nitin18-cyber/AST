@@ -11,6 +11,7 @@ import 'firebase_options.dart';
 
 final db = FirebaseFirestore.instance;
 final auth = FirebaseAuth.instance;
+const joinCode = 'shyambaba';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,15 +43,54 @@ class Login extends StatefulWidget {
 }
 
 class _LoginState extends State<Login> {
-  final email = TextEditingController(), pass = TextEditingController();
+  final name = TextEditingController();
+  final email = TextEditingController();
+  final pass = TextEditingController();
+  final code = TextEditingController();
+  bool isSignup = false;
+  bool busy = false;
   String error = '';
 
-  Future<void> login() async {
+  Future<void> submit() async {
+    setState(() { busy = true; error = ''; });
     try {
-      await auth.signInWithEmailAndPassword(
-          email: email.text.trim(), password: pass.text);
+      if (isSignup) {
+        if (name.text.trim().isEmpty) {
+          setState(() { busy = false; error = 'Apna naam likho.'; });
+          return;
+        }
+        if (code.text.trim().toLowerCase() != joinCode) {
+          setState(() { busy = false; error = 'Join Code galat hai.'; });
+          return;
+        }
+        final cred = await auth.createUserWithEmailAndPassword(
+          email: email.text.trim(),
+          password: pass.text,
+        );
+        await cred.user?.updateDisplayName(name.text.trim());
+        await cred.user?.reload();
+      } else {
+        await auth.signInWithEmailAndPassword(
+          email: email.text.trim(),
+          password: pass.text,
+        );
+      }
+    } on FirebaseAuthException catch (e) {
+      String msg = 'Kuch gadbad hui. Internet aur details check karo.';
+      if (e.code == 'email-already-in-use') {
+        msg = 'Ye email pehle se bana hai. Login karo.';
+      } else if (e.code == 'weak-password') {
+        msg = 'Password kam se kam 6 akshar ka rakho.';
+      } else if (e.code == 'invalid-email') {
+        msg = 'Sahi email likho (jaise naam@gmail.com).';
+      } else if (!isSignup) {
+        msg = 'Login nahi hua. Email, password aur internet check karo.';
+      }
+      if (mounted) setState(() => error = msg);
     } catch (_) {
-      if (mounted) setState(() => error = 'Login nahi hua. ID, password aur internet check karo.');
+      if (mounted) setState(() => error = 'Internet check karke dobara koshish karo.');
+    } finally {
+      if (mounted) setState(() => busy = false);
     }
   }
 
@@ -60,13 +100,54 @@ class _LoginState extends State<Login> {
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
             child: Column(children: [
-              TextField(controller: email, keyboardType: TextInputType.emailAddress,
-                  decoration: const InputDecoration(labelText: 'Email')),
-              TextField(controller: pass, obscureText: true,
-                  decoration: const InputDecoration(labelText: 'Password')),
+              Text(
+                isSignup ? 'Naya Driver Account' : 'Login',
+                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 16),
+              if (isSignup)
+                TextField(
+                  controller: name,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(labelText: 'Apna Naam'),
+                ),
+              TextField(
+                controller: email,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(labelText: 'Email'),
+              ),
+              TextField(
+                controller: pass,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Password (min 6 akshar)'),
+              ),
+              if (isSignup)
+                TextField(
+                  controller: code,
+                  decoration: const InputDecoration(labelText: 'Join Code'),
+                ),
               const SizedBox(height: 20),
-              FilledButton(onPressed: login, child: const Text('Login')),
-              Text(error),
+              FilledButton(
+                onPressed: busy ? null : submit,
+                child: Text(isSignup ? 'Account Banao' : 'Login'),
+              ),
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => setState(() {
+                          isSignup = !isSignup;
+                          error = '';
+                        }),
+                child: Text(isSignup
+                    ? 'Pehle se account hai? Login karo'
+                    : 'Naya Driver? Account Banao'),
+              ),
+              if (error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(error, style: const TextStyle(color: Colors.red)),
+                ),
             ]),
           ),
         ),
@@ -109,6 +190,12 @@ class _DriverState extends State<Driver> {
   String message = '';
   late final doc = db.doc('drivers/${widget.user.uid}');
 
+  String get driverName {
+    final dn = auth.currentUser?.displayName?.trim() ?? widget.user.displayName?.trim() ?? '';
+    if (dn.isNotEmpty) return dn;
+    return widget.user.email?.split('@').first ?? 'Driver';
+  }
+
   Future<void> start() async {
     setState(() { busy = true; message = ''; });
     var p = await Geolocator.checkPermission();
@@ -147,7 +234,7 @@ class _DriverState extends State<Driver> {
 
     sub = Geolocator.getPositionStream(locationSettings: settings).listen(
       (pos) => doc.set({
-        'name': widget.user.email!.split('@').first,
+        'name': driverName,
         'active': true,
         'lat': pos.latitude,
         'lng': pos.longitude,
@@ -187,7 +274,7 @@ class _DriverState extends State<Driver> {
           const SizedBox(height: 20),
           Text(message.isNotEmpty ? message : (on ? 'Location share ho rahi hai' : 'Location band hai')),
           const SizedBox(height: 24),
-          Text(widget.user.email ?? '', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+          Text(driverName, style: const TextStyle(color: Colors.grey, fontSize: 13)),
           TextButton(onPressed: () => auth.signOut(), child: const Text('Logout')),
         ]),
       ),
