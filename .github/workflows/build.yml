@@ -1,0 +1,42 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Project banao
+        run: |
+          flutter create --org com.example --project-name rickshaw app
+          cp main.dart firebase_options.dart app/lib/
+          cd app
+          flutter pub add firebase_core firebase_auth cloud_firestore geolocator flutter_map latlong2
+          P=""
+          for n in INTERNET ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION FOREGROUND_SERVICE FOREGROUND_SERVICE_LOCATION WAKE_LOCK; do
+            P="$P<uses-permission android:name=\"android.permission.$n\"/>\n    "
+          done
+          sed -i "s|<application|$P<application|" android/app/src/main/AndroidManifest.xml
+      - name: APK
+        run: cd app && flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+      - name: Website
+        run: cd app && flutter build web --release --base-href "/${{ github.event.repository.name }}/"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: app/build/web
+      - uses: actions/deploy-pages@v4
