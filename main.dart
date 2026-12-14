@@ -186,6 +186,9 @@ class _DriverState extends State<Driver> {
           ),
           const SizedBox(height: 20),
           Text(message.isNotEmpty ? message : (on ? 'Location share ho rahi hai' : 'Location band hai')),
+          const SizedBox(height: 24),
+          Text(widget.user.email ?? '', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+          TextButton(onPressed: () => auth.signOut(), child: const Text('Logout')),
         ]),
       ),
     );
@@ -209,7 +212,12 @@ class _OwnerMapState extends State<OwnerMap> {
 
   @override
   Widget build(BuildContext c) => Scaffold(
-        appBar: AppBar(title: const Text('Mere Drivers')),
+        appBar: AppBar(
+          title: const Text('Mere Drivers'),
+          actions: [
+            IconButton(icon: const Icon(Icons.logout), onPressed: () => auth.signOut()),
+          ],
+        ),
         body: StreamBuilder(
           stream: drivers,
           builder: (_, s) {
