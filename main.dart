@@ -1,0 +1,248 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:latlong2/latlong.dart';
+import 'firebase_options.dart';
+
+final db = FirebaseFirestore.instance;
+final auth = FirebaseAuth.instance;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  runApp(MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(colorSchemeSeed: const Color(0xFF0B6E4F)),
+    home: StreamBuilder<User?>(
+      stream: auth.authStateChanges(),
+      builder: (_, s) {
+        if (s.connectionState == ConnectionState.waiting) return const Loading();
+        return s.data == null ? const Login() : RoleGate(s.data!);
+      },
+    ),
+  ));
+}
+
+class Loading extends StatelessWidget {
+  const Loading({super.key});
+  @override
+  Widget build(BuildContext c) =>
+      const Scaffold(body: Center(child: CircularProgressIndicator()));
+}
+
+class Login extends StatefulWidget {
+  const Login({super.key});
+  @override
+  State<Login> createState() => _LoginState();
+}
+
+class _LoginState extends State<Login> {
+  final email = TextEditingController(), pass = TextEditingController();
+  String error = '';
+
+  Future<void> login() async {
+    try {
+      await auth.signInWithEmailAndPassword(
+          email: email.text.trim(), password: pass.text);
+    } catch (_) {
+      if (mounted) setState(() => error = 'Login nahi hua. ID, password aur internet check karo.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+        body: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(children: [
+              TextField(controller: email, keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(labelText: 'Email')),
+              TextField(controller: pass, obscureText: true,
+                  decoration: const InputDecoration(labelText: 'Password')),
+              const SizedBox(height: 20),
+              FilledButton(onPressed: login, child: const Text('Login')),
+              Text(error),
+            ]),
+          ),
+        ),
+      );
+}
+
+/// admins collection mein naam ho to map, warna driver screen.
+class RoleGate extends StatefulWidget {
+  const RoleGate(this.user, {super.key});
+  final User user;
+  @override
+  State<RoleGate> createState() => _RoleGateState();
+}
+
+class _RoleGateState extends State<RoleGate> {
+  late final role = db.doc('admins/${widget.user.uid}').get();
+  @override
+  Widget build(BuildContext c) => FutureBuilder(
+        future: role,
+        builder: (_, s) {
+          if (s.hasError) {
+            return const Scaffold(body: Center(child: Text('Internet check karke app dobara kholo')));
+          }
+          if (!s.hasData) return const Loading();
+          return s.data!.exists ? const OwnerMap() : Driver(widget.user);
+        },
+      );
+}
+
+class Driver extends StatefulWidget {
+  const Driver(this.user, {super.key});
+  final User user;
+  @override
+  State<Driver> createState() => _DriverState();
+}
+
+class _DriverState extends State<Driver> {
+  StreamSubscription<Position>? sub;
+  bool busy = false;
+  String message = '';
+  late final doc = db.doc('drivers/${widget.user.uid}');
+
+  Future<void> start() async {
+    setState(() { busy = true; message = ''; });
+    var p = await Geolocator.checkPermission();
+    if (p == LocationPermission.denied) p = await Geolocator.requestPermission();
+    final gps = await Geolocator.isLocationServiceEnabled();
+    if (!mounted) return;
+    if (!gps || p == LocationPermission.denied || p == LocationPermission.deniedForever) {
+      setState(() { busy = false; message = 'GPS on karo aur location allow karo'; });
+      if (!gps) {
+        await Geolocator.openLocationSettings();
+      } else {
+        await Geolocator.openAppSettings();
+      }
+      return;
+    }
+
+    final LocationSettings settings = defaultTargetPlatform == TargetPlatform.android
+        ? AndroidSettings(
+            accuracy: LocationAccuracy.high,
+            distanceFilter: 10,
+            foregroundNotificationConfig: const ForegroundNotificationConfig(
+              notificationTitle: 'Location chalu hai',
+              notificationText: 'Band karne ke liye app mein OFF dabao',
+              enableWakeLock: true,
+              setOngoing: true,
+            ),
+          )
+        : AppleSettings(
+            accuracy: LocationAccuracy.high,
+            distanceFilter: 10,
+            activityType: ActivityType.automotiveNavigation,
+            allowBackgroundLocationUpdates: true,
+            showBackgroundLocationIndicator: true,
+            pauseLocationUpdatesAutomatically: false,
+          );
+
+    sub = Geolocator.getPositionStream(locationSettings: settings).listen(
+      (pos) => doc.set({
+        'name': widget.user.email!.split('@').first,
+        'active': true,
+        'lat': pos.latitude,
+        'lng': pos.longitude,
+        'time': FieldValue.serverTimestamp(),
+      }),
+      onError: (_) {
+        stop();
+        if (mounted) setState(() => message = 'Location band ho gayi. Dobara START dabao.');
+      },
+    );
+    setState(() => busy = false);
+  }
+
+  void stop() {
+    sub?.cancel();
+    sub = null;
+    doc.set({'active': false});
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    final on = sub != null;
+    return Scaffold(
+      body: Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SizedBox.square(
+            dimension: 220,
+            child: FilledButton(
+              style: FilledButton.styleFrom(
+                  shape: const CircleBorder(),
+                  backgroundColor: on ? Colors.red.shade700 : Colors.green.shade700),
+              onPressed: busy ? null : (on ? stop : start),
+              child: Text(on ? 'OFF' : 'START', style: const TextStyle(fontSize: 40)),
+            ),
+          ),
+          const SizedBox(height: 20),
+          Text(message.isNotEmpty ? message : (on ? 'Location share ho rahi hai' : 'Location band hai')),
+        ]),
+      ),
+    );
+  }
+}
+
+class OwnerMap extends StatefulWidget {
+  const OwnerMap({super.key});
+  @override
+  State<OwnerMap> createState() => _OwnerMapState();
+}
+
+class _OwnerMapState extends State<OwnerMap> {
+  final drivers = db.collection('drivers').where('active', isEqualTo: true).snapshots();
+
+  String ago(Timestamp? t) {
+    if (t == null) return 'abhi';
+    final m = DateTime.now().difference(t.toDate()).inMinutes;
+    return m < 1 ? 'abhi' : '$m min pehle';
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+        appBar: AppBar(title: const Text('Mere Drivers')),
+        body: StreamBuilder(
+          stream: drivers,
+          builder: (_, s) {
+            if (s.hasError) return const Center(child: Text('Data nahi mila'));
+            final docs = s.data?.docs ?? [];
+            return FlutterMap(
+              options: const MapOptions(initialCenter: LatLng(22.97, 78.65), initialZoom: 5),
+              children: [
+                TileLayer(
+                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  userAgentPackageName: 'com.example.rickshaw',
+                ),
+                MarkerLayer(markers: [
+                  for (final d in docs)
+                    Marker(
+                      point: LatLng(d['lat'], d['lng']),
+                      width: 130,
+                      height: 90,
+                      child: Column(children: [
+                        Container(
+                          color: Colors.white,
+                          child: Text('${d['name']}\n${ago(d['time'])}',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Colors.black, fontSize: 11)),
+                        ),
+                        const Icon(Icons.electric_rickshaw, size: 34, color: Colors.green),
+                      ]),
+                    ),
+                ]),
+                const SimpleAttributionWidget(source: Text('OpenStreetMap contributors')),
+              ],
+            );
+          },
+        ),
+      );
+}
