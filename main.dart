@@ -17,6 +17,14 @@ const joinCode = 'shyambaba';
 
 bool get isAndroidApp => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
+String todayKey([DateTime? d]) {
+  final dt = d ?? DateTime.now();
+  final y = dt.year.toString().padLeft(4, '0');
+  final m = dt.month.toString().padLeft(2, '0');
+  final day = dt.day.toString().padLeft(2, '0');
+  return '$y-$m-$day';
+}
+
 Future<void> initBackgroundService() async {
   if (!isAndroidApp) return;
   final service = FlutterBackgroundService();
@@ -45,25 +53,81 @@ void onStart(ServiceInstance service) async {
     return;
   }
 
-  final doc = FirebaseFirestore.instance.doc('drivers/${user.uid}');
+  final fdb = FirebaseFirestore.instance;
+  final doc = fdb.doc('drivers/${user.uid}');
   final dn = user.displayName?.trim() ?? '';
   final driverName = dn.isNotEmpty ? dn : (user.email?.split('@').first ?? 'Driver');
 
-  void savePos(Position pos) {
-    doc.set({
+  String currentDay = todayKey();
+  double totalKm = 0;
+  double? lastLat;
+  double? lastLng;
+
+  Future<void> loadDay(String day) async {
+    currentDay = day;
+    totalKm = 0;
+    lastLat = null;
+    lastLng = null;
+    try {
+      final snap = await doc.collection('days').doc(day).get();
+      if (snap.exists) {
+        final data = snap.data() ?? {};
+        totalKm = ((data['km'] ?? 0) as num).toDouble();
+        final pts = (data['points'] as List?) ?? [];
+        if (pts.isNotEmpty) {
+          final last = pts.last as Map;
+          lastLat = (last['lat'] as num).toDouble();
+          lastLng = (last['lng'] as num).toDouble();
+        }
+      }
+    } catch (_) {}
+  }
+
+  await loadDay(currentDay);
+
+  Future<void> savePos(Position pos) async {
+    final day = todayKey();
+    if (day != currentDay) await loadDay(day);
+
+    await doc.set({
       'name': driverName,
       'active': true,
       'lat': pos.latitude,
       'lng': pos.longitude,
       'time': FieldValue.serverTimestamp(),
     });
+
+    double distM = 0;
+    if (lastLat != null && lastLng != null) {
+      distM = Geolocator.distanceBetween(lastLat!, lastLng!, pos.latitude, pos.longitude);
+    }
+
+    if (lastLat == null || distM >= 30) {
+      if (lastLat != null && distM < 5000) {
+        totalKm += distM / 1000.0;
+      }
+      lastLat = pos.latitude;
+      lastLng = pos.longitude;
+      await doc.collection('days').doc(day).set({
+        'name': driverName,
+        'date': day,
+        'km': totalKm,
+        'points': FieldValue.arrayUnion([
+          {
+            'lat': pos.latitude,
+            'lng': pos.longitude,
+            't': DateTime.now().millisecondsSinceEpoch,
+          }
+        ]),
+      }, SetOptions(merge: true));
+    }
   }
 
   StreamSubscription<Position>? sub;
 
   service.on('stop').listen((_) async {
     await sub?.cancel();
-    await doc.set({'active': false});
+    await doc.set({'active': false}, SetOptions(merge: true));
     await service.stopSelf();
   });
 
@@ -71,13 +135,13 @@ void onStart(ServiceInstance service) async {
     final first = await Geolocator.getCurrentPosition(
       locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
     );
-    savePos(first);
+    await savePos(first);
   } catch (_) {}
 
   sub = Geolocator.getPositionStream(
     locationSettings: const LocationSettings(
       accuracy: LocationAccuracy.high,
-      distanceFilter: 10,
+      distanceFilter: 15,
     ),
   ).listen(savePos, onError: (_) {});
 }
@@ -224,7 +288,6 @@ class _LoginState extends State<Login> {
       );
 }
 
-/// admins collection mein naam ho to map, warna driver screen.
 class RoleGate extends StatefulWidget {
   const RoleGate(this.user, {super.key});
   final User user;
@@ -304,7 +367,7 @@ class _DriverState extends State<Driver> {
     sub = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.high,
-        distanceFilter: 10,
+        distanceFilter: 15,
       ),
     ).listen(
       (pos) => doc.set({
@@ -328,7 +391,7 @@ class _DriverState extends State<Driver> {
     } else {
       await sub?.cancel();
       sub = null;
-      await doc.set({'active': false});
+      await doc.set({'active': false}, SetOptions(merge: true));
     }
     if (mounted) setState(() => on = false);
   }
@@ -392,11 +455,26 @@ class _OwnerMapState extends State<OwnerMap> {
     return m < 1 ? 'abhi' : '$m min pehle';
   }
 
+  void openDetail(String uid, String name) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => DriverDetailPage(uid: uid, name: name)),
+    );
+  }
+
   @override
   Widget build(BuildContext c) => Scaffold(
         appBar: AppBar(
           title: const Text('Mere Drivers'),
           actions: [
+            TextButton.icon(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const DriversListPage()),
+              ),
+              icon: const Icon(Icons.people),
+              label: const Text('Drivers'),
+            ),
             IconButton(icon: const Icon(Icons.logout), onPressed: () => auth.signOut()),
           ],
         ),
@@ -418,15 +496,18 @@ class _OwnerMapState extends State<OwnerMap> {
                       point: LatLng(d['lat'], d['lng']),
                       width: 130,
                       height: 90,
-                      child: Column(children: [
-                        Container(
-                          color: Colors.white,
-                          child: Text('${d['name']}\n${ago(d['time'])}',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(color: Colors.black, fontSize: 11)),
-                        ),
-                        const Icon(Icons.electric_rickshaw, size: 34, color: Colors.green),
-                      ]),
+                      child: GestureDetector(
+                        onTap: () => openDetail(d.id, d['name'] ?? 'Driver'),
+                        child: Column(children: [
+                          Container(
+                            color: Colors.white,
+                            child: Text('${d['name']}\n${ago(d['time'])}',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: Colors.black, fontSize: 11)),
+                          ),
+                          const Icon(Icons.electric_rickshaw, size: 34, color: Colors.green),
+                        ]),
+                      ),
                     ),
                 ]),
                 const SimpleAttributionWidget(source: Text('OpenStreetMap contributors')),
@@ -435,4 +516,193 @@ class _OwnerMapState extends State<OwnerMap> {
           },
         ),
       );
+}
+
+class DriversListPage extends StatelessWidget {
+  const DriversListPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Sabhi Drivers')),
+      body: StreamBuilder<QuerySnapshot>(
+        stream: db.collection('drivers').snapshots(),
+        builder: (_, s) {
+          if (s.hasError) return const Center(child: Text('Data nahi mila'));
+          if (!s.hasData) return const Loading();
+          final docs = s.data!.docs;
+          if (docs.isEmpty) {
+            return const Center(child: Text('Abhi koi driver nahi hai'));
+          }
+          return ListView.separated(
+            itemCount: docs.length,
+            separatorBuilder: (_, __) => const Divider(height: 1),
+            itemBuilder: (_, i) {
+              final d = docs[i];
+              final data = d.data() as Map<String, dynamic>;
+              final name = (data['name'] ?? 'Driver').toString();
+              final active = data['active'] == true;
+              return ListTile(
+                leading: Icon(
+                  Icons.electric_rickshaw,
+                  color: active ? Colors.green : Colors.grey,
+                ),
+                title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: Text(active ? 'Abhi chalu hai' : 'Band hai'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => DriverDetailPage(uid: d.id, name: name),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class DriverDetailPage extends StatefulWidget {
+  const DriverDetailPage({super.key, required this.uid, required this.name});
+  final String uid;
+  final String name;
+
+  @override
+  State<DriverDetailPage> createState() => _DriverDetailPageState();
+}
+
+class _DriverDetailPageState extends State<DriverDetailPage> {
+  DateTime selectedDate = DateTime.now();
+
+  String fmtTime(int? ms) {
+    if (ms == null) return '--:--';
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    final h = d.hour.toString().padLeft(2, '0');
+    final m = d.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final day = todayKey(selectedDate);
+    final dayStream = db.doc('drivers/${widget.uid}/days/$day').snapshots();
+
+    return Scaffold(
+      appBar: AppBar(title: Text('${widget.name} - Route')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.chevron_left),
+                  onPressed: () => setState(() =>
+                      selectedDate = selectedDate.subtract(const Duration(days: 1))),
+                ),
+                Text(day, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                IconButton(
+                  icon: const Icon(Icons.chevron_right),
+                  onPressed: day == todayKey()
+                      ? null
+                      : () => setState(() =>
+                          selectedDate = selectedDate.add(const Duration(days: 1))),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: StreamBuilder<DocumentSnapshot>(
+              stream: dayStream,
+              builder: (_, s) {
+                if (s.hasError) return const Center(child: Text('Data nahi mila'));
+                if (!s.hasData) return const Loading();
+                if (!s.data!.exists) {
+                  return const Center(child: Text('Is din koi route record nahi hai'));
+                }
+
+                final data = (s.data!.data() as Map<String, dynamic>?) ?? {};
+                final km = ((data['km'] ?? 0) as num).toDouble();
+                final rawPts = (data['points'] as List?) ?? [];
+                final pts = <LatLng>[];
+                int? firstT;
+                int? lastT;
+
+                for (final p in rawPts) {
+                  final m = p as Map;
+                  pts.add(LatLng((m['lat'] as num).toDouble(), (m['lng'] as num).toDouble()));
+                  firstT ??= (m['t'] as num?)?.toInt();
+                  lastT = (m['t'] as num?)?.toInt();
+                }
+
+                if (pts.isEmpty) {
+                  return const Center(child: Text('Is din koi route record nahi hai'));
+                }
+
+                return Column(
+                  children: [
+                    Card(
+                      margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceAround,
+                          children: [
+                            Column(children: [
+                              const Text('Total Chala', style: TextStyle(color: Colors.grey, fontSize: 12)),
+                              Text('${km.toStringAsFixed(2)} km',
+                                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFF0B6E4F))),
+                            ]),
+                            Column(children: [
+                              const Text('Samay', style: TextStyle(color: Colors.grey, fontSize: 12)),
+                              Text('${fmtTime(firstT)} - ${fmtTime(lastT)}',
+                                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                            ]),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: FlutterMap(
+                        options: MapOptions(initialCenter: pts.last, initialZoom: 14),
+                        children: [
+                          TileLayer(
+                            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                            userAgentPackageName: 'com.example.rickshaw',
+                          ),
+                          PolylineLayer(
+                            polylines: [
+                              Polyline(points: pts, strokeWidth: 4.5, color: Colors.blue),
+                            ],
+                          ),
+                          MarkerLayer(markers: [
+                            Marker(
+                              point: pts.first,
+                              width: 40,
+                              height: 40,
+                              child: const Icon(Icons.flag, color: Colors.green, size: 32),
+                            ),
+                            Marker(
+                              point: pts.last,
+                              width: 40,
+                              height: 40,
+                              child: const Icon(Icons.electric_rickshaw, color: Colors.red, size: 32),
+                            ),
+                          ]),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
