@@ -18,13 +18,36 @@ const joinCode = 'shyambaba';
 
 const kPrimary = Color(0xFF0A6B4B);
 const kPrimaryDark = Color(0xFF064E37);
-const kBg = Color(0xFFF3F6F4);
+const kAccent = Color(0xFF10B981);
+const kBg = Color(0xFFF1F5F3);
 const kCard = Colors.white;
+const kText = Color(0xFF0F172A);
 const kTextMuted = Color(0xFF64748B);
-const kDanger = Color(0xFFC62828);
+const kDanger = Color(0xFFDC2626);
+const kAmber = Color(0xFFD97706);
+
+const kOsmUrl = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const kSatUrl =
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const kSatLabelsUrl =
+    'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
 
 bool get isAndroidApp =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+bool isReallyLive(bool active, Timestamp? t) {
+  if (!active || t == null) return false;
+  return DateTime.now().difference(t.toDate()).inMinutes < 3;
+}
+
+String timeAgoLabel(Timestamp? t) {
+  if (t == null) return 'no data';
+  final diff = DateTime.now().difference(t.toDate());
+  if (diff.inSeconds < 60) return 'abhi';
+  if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+  if (diff.inHours < 24) return '${diff.inHours}h ago';
+  return '${diff.inDays}d ago';
+}
 
 String todayKey([DateTime? d]) {
   final dt = d ?? DateTime.now();
@@ -40,8 +63,31 @@ String prettyDate(DateTime d) {
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
   ];
   final now = DateTime.now();
-  if (todayKey(d) == todayKey(now)) return 'Aaj, ${d.day} ${months[d.month - 1]}';
+  if (todayKey(d) == todayKey(now)) {
+    return 'Aaj, ${d.day} ${months[d.month - 1]}';
+  }
   return '${d.day} ${months[d.month - 1]} ${d.year}';
+}
+
+List<Widget> buildBaseTileLayers(bool isSatellite) {
+  if (!isSatellite) {
+    return [
+      TileLayer(
+        urlTemplate: kOsmUrl,
+        userAgentPackageName: 'com.example.rickshaw',
+      ),
+    ];
+  }
+  return [
+    TileLayer(
+      urlTemplate: kSatUrl,
+      userAgentPackageName: 'com.example.rickshaw',
+    ),
+    TileLayer(
+      urlTemplate: kSatLabelsUrl,
+      userAgentPackageName: 'com.example.rickshaw',
+    ),
+  ];
 }
 
 Future<void> initBackgroundService() async {
@@ -51,7 +97,7 @@ Future<void> initBackgroundService() async {
     await service.configure(
       androidConfiguration: AndroidConfiguration(
         onStart: onStart,
-        autoStart: false,
+        autoStart: true,
         autoStartOnBoot: true,
         isForegroundMode: true,
         initialNotificationTitle: 'Rickshaw Tracker chalu hai',
@@ -75,46 +121,34 @@ void onStart(ServiceInstance service) async {
     return;
   }
 
+  try {
+    final p = await Geolocator.checkPermission();
+    final gps = await Geolocator.isLocationServiceEnabled();
+    if (!gps ||
+        p == LocationPermission.denied ||
+        p == LocationPermission.deniedForever) {
+      await service.stopSelf();
+      return;
+    }
+  } catch (_) {
+    await service.stopSelf();
+    return;
+  }
+
   final fdb = FirebaseFirestore.instance;
   final doc = fdb.doc('drivers/${user.uid}');
   final dn = user.displayName?.trim() ?? '';
   final driverName =
       dn.isNotEmpty ? dn : (user.email?.split('@').first ?? 'Driver');
 
-  String currentDay = todayKey();
-  double totalKm = 0;
   double? lastLat;
   double? lastLng;
   DateTime? lastDocWrite;
 
-  Future<void> loadDay(String day) async {
-    currentDay = day;
-    totalKm = 0;
-    lastLat = null;
-    lastLng = null;
-    try {
-      final snap = await doc.collection('days').doc(day).get();
-      if (snap.exists) {
-        final data = snap.data() ?? {};
-        totalKm = ((data['km'] ?? 0) as num).toDouble();
-        final pts = (data['points'] as List?) ?? [];
-        if (pts.isNotEmpty) {
-          final last = pts.last as Map;
-          lastLat = (last['lat'] as num).toDouble();
-          lastLng = (last['lng'] as num).toDouble();
-        }
-      }
-    } catch (_) {}
-  }
-
-  await loadDay(currentDay);
-
   Future<void> savePos(Position pos) async {
     final now = DateTime.now();
     final day = todayKey(now);
-    if (day != currentDay) await loadDay(day);
 
-    // Throttle live doc writes to avoid unnecessary network lag.
     if (lastDocWrite == null ||
         now.difference(lastDocWrite!).inSeconds >= 8) {
       lastDocWrite = now;
@@ -134,15 +168,11 @@ void onStart(ServiceInstance service) async {
     }
 
     if (lastLat == null || distM >= 35) {
-      if (lastLat != null && distM < 5000) {
-        totalKm += distM / 1000.0;
-      }
       lastLat = pos.latitude;
       lastLng = pos.longitude;
       await doc.collection('days').doc(day).set({
         'name': driverName,
         'date': day,
-        'km': totalKm,
         'points': FieldValue.arrayUnion([
           {
             'lat': pos.latitude,
@@ -189,7 +219,6 @@ Future<void> main() async {
       await auth.setPersistence(Persistence.LOCAL);
     } catch (_) {}
   } else {
-    // Do not block the first UI frame on background service setup.
     unawaited(initBackgroundService());
   }
 
@@ -263,14 +292,24 @@ class LoadingScreen extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: 68,
-                height: 68,
+                width: 72,
+                height: 72,
                 decoration: BoxDecoration(
-                  color: kPrimary,
-                  borderRadius: BorderRadius.circular(20),
+                  gradient: const LinearGradient(
+                    colors: [kPrimary, kPrimaryDark],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.circular(22),
+                  boxShadow: const [
+                    BoxShadow(
+                        color: Color(0x330A6B4B),
+                        blurRadius: 16,
+                        offset: Offset(0, 6)),
+                  ],
                 ),
                 child: const Icon(Icons.electric_rickshaw,
-                    color: Colors.white, size: 36),
+                    color: Colors.white, size: 38),
               ),
               const SizedBox(height: 18),
               const SizedBox(
@@ -373,7 +412,7 @@ class _LoginPageState extends State<LoginPage> {
           decoration: const BoxDecoration(
             gradient: LinearGradient(
               colors: [kPrimary, kPrimaryDark, kBg, kBg],
-              stops: [0.0, 0.34, 0.34, 1.0],
+              stops: [0.0, 0.35, 0.35, 1.0],
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
             ),
@@ -388,48 +427,48 @@ class _LoginPageState extends State<LoginPage> {
                   child: Column(
                     children: [
                       Container(
-                        width: 72,
-                        height: 72,
+                        width: 74,
+                        height: 74,
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          borderRadius: BorderRadius.circular(22),
+                          borderRadius: BorderRadius.circular(24),
                           boxShadow: const [
                             BoxShadow(
                               color: Colors.black26,
-                              blurRadius: 16,
+                              blurRadius: 18,
                               offset: Offset(0, 6),
                             )
                           ],
                         ),
                         child: const Icon(Icons.electric_rickshaw,
-                            size: 40, color: kPrimary),
+                            size: 42, color: kPrimary),
                       ),
                       const SizedBox(height: 14),
                       const Text(
                         'Rickshaw Tracker',
                         style: TextStyle(
-                          fontSize: 26,
+                          fontSize: 27,
                           fontWeight: FontWeight.w800,
                           color: Colors.white,
-                          letterSpacing: 0.3,
+                          letterSpacing: 0.2,
                         ),
                       ),
                       const SizedBox(height: 4),
                       const Text(
-                        'Live Tracking & Daily Route Summary',
+                        'Live Fleet Tracking & Route History',
                         style: TextStyle(fontSize: 13, color: Colors.white70),
                       ),
-                      const SizedBox(height: 26),
+                      const SizedBox(height: 28),
                       Container(
-                        padding: const EdgeInsets.all(22),
+                        padding: const EdgeInsets.all(24),
                         decoration: BoxDecoration(
                           color: kCard,
-                          borderRadius: BorderRadius.circular(24),
+                          borderRadius: BorderRadius.circular(26),
                           boxShadow: const [
                             BoxShadow(
-                              color: Color(0x14000000),
-                              blurRadius: 24,
-                              offset: Offset(0, 8),
+                              color: Color(0x16000000),
+                              blurRadius: 28,
+                              offset: Offset(0, 10),
                             )
                           ],
                         ),
@@ -439,8 +478,9 @@ class _LoginPageState extends State<LoginPage> {
                             Text(
                               isSignup ? 'Naya Driver Account' : 'Welcome Back',
                               style: const TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w700,
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: kText,
                               ),
                             ),
                             const SizedBox(height: 4),
@@ -514,9 +554,9 @@ class _LoginPageState extends State<LoginPage> {
                                 ),
                               ),
                             ],
-                            const SizedBox(height: 20),
+                            const SizedBox(height: 22),
                             SizedBox(
-                              height: 50,
+                              height: 52,
                               child: FilledButton(
                                 onPressed: busy ? null : submit,
                                 child: busy
@@ -545,7 +585,7 @@ class _LoginPageState extends State<LoginPage> {
                                     : 'Naya Driver? Account Banao',
                                 style: const TextStyle(
                                     color: kPrimary,
-                                    fontWeight: FontWeight.w600),
+                                    fontWeight: FontWeight.w700),
                               ),
                             ),
                           ],
@@ -647,13 +687,25 @@ class _DriverPageState extends State<DriverPage> {
   @override
   void initState() {
     super.initState();
-    _checkRunning();
+    _checkAndAutoStart();
   }
 
-  Future<void> _checkRunning() async {
+  Future<void> _checkAndAutoStart() async {
     if (!isAndroidApp) return;
-    final running = await FlutterBackgroundService().isRunning();
-    if (mounted) setState(() => on = running);
+    final service = FlutterBackgroundService();
+    final running = await service.isRunning();
+    if (running) {
+      if (mounted) setState(() => on = true);
+      return;
+    }
+    final p = await Geolocator.checkPermission();
+    final gps = await Geolocator.isLocationServiceEnabled();
+    if (gps &&
+        (p == LocationPermission.always ||
+            p == LocationPermission.whileInUse)) {
+      await service.startService();
+      if (mounted) setState(() => on = true);
+    }
   }
 
   Future<void> start() async {
@@ -709,7 +761,8 @@ class _DriverPageState extends State<DriverPage> {
       onError: (_) {
         stop();
         if (mounted) {
-          setState(() => message = 'Location band ho gayi. Dobara START dabao.');
+          setState(
+              () => message = 'Location band ho gayi. Dobara START dabao.');
         }
       },
     );
@@ -759,21 +812,13 @@ class _DriverPageState extends State<DriverPage> {
   Widget build(BuildContext c) {
     final btnColor = on ? kDanger : kPrimary;
     final ringColor =
-        on ? const Color(0x33C62828) : const Color(0x330A6B4B);
-    final todayStream =
-        db.doc('drivers/${widget.user.uid}/days/${todayKey()}').snapshots();
+        on ? const Color(0x26DC2626) : const Color(0x260A6B4B);
 
     return Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(driverName,
-                style:
-                    const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-            const Text('Driver Dashboard',
-                style: TextStyle(fontSize: 12, color: Colors.white70)),
-          ],
+        title: Text(
+          driverName,
+          style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
         ),
         actions: [
           IconButton(
@@ -784,162 +829,101 @@ class _DriverPageState extends State<DriverPage> {
         ],
       ),
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            children: [
-              // Status pill
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                decoration: BoxDecoration(
-                  color: on
-                      ? const Color(0xFFE8F5E9)
-                      : const Color(0xFFF1F5F9),
-                  borderRadius: BorderRadius.circular(30),
-                  border: Border.all(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  decoration: BoxDecoration(
                     color: on
-                        ? const Color(0xFF4CAF50)
-                        : const Color(0xFFCBD5E1),
+                        ? const Color(0xFFDCFCE7)
+                        : const Color(0xFFE2E8F0),
+                    borderRadius: BorderRadius.circular(30),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: on ? kAccent : Colors.grey,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        on ? 'LOCATION CHALU HAI' : 'LOCATION BAND HAI',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13,
+                          color: on ? kPrimaryDark : kTextMuted,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 10,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        color: on ? Colors.green : Colors.grey,
-                        shape: BoxShape.circle,
+                const SizedBox(height: 44),
+                Container(
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: ringColor,
+                  ),
+                  child: SizedBox.square(
+                    dimension: 220,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        shape: const CircleBorder(),
+                        backgroundColor: btnColor,
+                        elevation: 8,
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      on ? 'DUTY CHALU HAI' : 'DUTY BAND HAI',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 13,
-                        color: on ? kPrimaryDark : kTextMuted,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Spacer(),
-              // Big tactile button
-              Container(
-                padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: ringColor,
-                ),
-                child: SizedBox.square(
-                  dimension: 210,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      shape: const CircleBorder(),
-                      backgroundColor: btnColor,
-                      elevation: 6,
-                    ),
-                    onPressed: busy ? null : (on ? stop : start),
-                    child: busy
-                        ? const CircularProgressIndicator(color: Colors.white)
-                        : Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                  on
-                                      ? Icons.stop_rounded
-                                      : Icons.play_arrow_rounded,
-                                  size: 56),
-                              const SizedBox(height: 4),
-                              Text(
-                                on ? 'OFF' : 'START',
-                                style: const TextStyle(
-                                  fontSize: 34,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 1,
+                      onPressed: busy ? null : (on ? stop : start),
+                      child: busy
+                          ? const CircularProgressIndicator(color: Colors.white)
+                          : Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                    on
+                                        ? Icons.stop_rounded
+                                        : Icons.play_arrow_rounded,
+                                    size: 58),
+                                const SizedBox(height: 2),
+                                Text(
+                                  on ? 'OFF' : 'START',
+                                  style: const TextStyle(
+                                    fontSize: 36,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 1,
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
+                              ],
+                            ),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 20),
-              Text(
-                message.isNotEmpty
-                    ? message
-                    : (on
-                        ? 'Location background mein share ho rahi hai'
-                        : 'Kaam shuru karne ke liye START dabao'),
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 15,
-                  color: message.isNotEmpty ? kDanger : kTextMuted,
-                  fontWeight: FontWeight.w500,
+                const SizedBox(height: 28),
+                Text(
+                  message.isNotEmpty
+                      ? message
+                      : (on
+                          ? 'Location share ho rahi hai'
+                          : 'Shuru karne ke liye START dabao'),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 15,
+                    color: message.isNotEmpty ? kDanger : kTextMuted,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              const Spacer(),
-              // Today summary card
-              StreamBuilder<DocumentSnapshot>(
-                stream: todayStream,
-                builder: (_, s) {
-                  double km = 0;
-                  if (s.hasData && s.data!.exists) {
-                    final d = s.data!.data() as Map<String, dynamic>?;
-                    km = ((d?['km'] ?? 0) as num).toDouble();
-                  }
-                  return Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      color: kCard,
-                      borderRadius: BorderRadius.circular(20),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x0D000000),
-                          blurRadius: 12,
-                          offset: Offset(0, 4),
-                        )
-                      ],
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFE8F5E9),
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          child: const Icon(Icons.route, color: kPrimary),
-                        ),
-                        const SizedBox(width: 14),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('Aaj ka Total',
-                                style:
-                                    TextStyle(color: kTextMuted, fontSize: 13)),
-                            Text(
-                              '${km.toStringAsFixed(2)} km',
-                              style: const TextStyle(
-                                fontSize: 22,
-                                fontWeight: FontWeight.w800,
-                                color: kPrimaryDark,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -970,7 +954,8 @@ class _OwnerShellState extends State<OwnerShell> {
         selectedIndex: tab,
         onDestinationSelected: (i) => setState(() => tab = i),
         backgroundColor: kCard,
-        indicatorColor: const Color(0xFFD7EFE5),
+        elevation: 6,
+        indicatorColor: const Color(0xFFD1FAE5),
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.map_outlined),
@@ -988,6 +973,22 @@ class _OwnerShellState extends State<OwnerShell> {
   }
 }
 
+class _DriverItem {
+  _DriverItem({
+    required this.uid,
+    required this.name,
+    required this.point,
+    required this.live,
+    required this.time,
+  });
+
+  final String uid;
+  final String name;
+  final LatLng point;
+  final bool live;
+  final Timestamp? time;
+}
+
 class OwnerMapTab extends StatefulWidget {
   const OwnerMapTab({super.key});
   @override
@@ -996,15 +997,26 @@ class OwnerMapTab extends StatefulWidget {
 
 class _OwnerMapTabState extends State<OwnerMapTab> {
   final mapController = MapController();
+  final searchCtrl = TextEditingController();
   late final Stream<QuerySnapshot> driversStream =
-      db.collection('drivers').where('active', isEqualTo: true).snapshots();
+      db.collection('drivers').snapshots();
+  Timer? _tick;
+  bool isSatellite = false;
+  String query = '';
 
-  String ago(Timestamp? t) {
-    if (t == null) return 'abhi';
-    final m = DateTime.now().difference(t.toDate()).inMinutes;
-    if (m < 1) return 'abhi';
-    if (m < 60) return '$m min';
-    return '${(m / 60).floor()}h';
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    searchCtrl.dispose();
+    super.dispose();
   }
 
   void openDetail(String uid, String name) {
@@ -1014,11 +1026,20 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
     );
   }
 
+  void focusDriver(_DriverItem item) {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      query = '';
+      searchCtrl.clear();
+    });
+    mapController.move(item.point, 16.5);
+  }
+
   @override
   Widget build(BuildContext c) => Scaffold(
         appBar: AppBar(
           title: const Text('Live Fleet Map',
-              style: TextStyle(fontWeight: FontWeight.w700)),
+              style: TextStyle(fontWeight: FontWeight.w800)),
           actions: [
             IconButton(
               tooltip: 'Logout',
@@ -1034,23 +1055,38 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
               return const Center(child: Text('Data nahi mila'));
             }
             final docs = s.data?.docs ?? [];
-            final points = <LatLng>[];
+            final items = <_DriverItem>[];
             final markers = <Marker>[];
+            int liveCount = 0;
 
             for (final d in docs) {
               final data = d.data() as Map<String, dynamic>;
               final lat = data['lat'];
               final lng = data['lng'];
               if (lat is! num || lng is! num) continue;
+
               final pt = LatLng(lat.toDouble(), lng.toDouble());
-              points.add(pt);
               final name = (data['name'] ?? 'Driver').toString();
               final time = data['time'] as Timestamp?;
+              final live = isReallyLive(data['active'] == true, time);
+              if (live) liveCount++;
+
+              items.add(_DriverItem(
+                uid: d.id,
+                name: name,
+                point: pt,
+                live: live,
+                time: time,
+              ));
+
+              final badgeColor = live ? kAccent : kAmber;
+              final statusText = live ? 'LIVE' : timeAgoLabel(time);
+
               markers.add(
                 Marker(
                   point: pt,
-                  width: 140,
-                  height: 76,
+                  width: 156,
+                  height: 78,
                   child: GestureDetector(
                     onTap: () => openDetail(d.id, name),
                     child: Column(
@@ -1058,10 +1094,16 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                       children: [
                         Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 3),
+                              horizontal: 9, vertical: 4),
                           decoration: BoxDecoration(
                             color: Colors.white,
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: live
+                                  ? const Color(0x9910B981)
+                                  : const Color(0x99D97706),
+                              width: 1.4,
+                            ),
                             boxShadow: const [
                               BoxShadow(
                                   color: Colors.black26,
@@ -1069,29 +1111,48 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                                   offset: Offset(0, 2))
                             ],
                           ),
-                          child: Text(
-                            '$name · ${ago(time)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.black87,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                            ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: badgeColor,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  '$name · $statusText',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: live
+                                        ? kPrimaryDark
+                                        : const Color(0xFF92400E),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 3),
                         Container(
-                          padding: const EdgeInsets.all(5),
-                          decoration: const BoxDecoration(
-                            color: kPrimary,
+                          padding: const EdgeInsets.all(6),
+                          decoration: BoxDecoration(
+                            color: live ? kPrimary : const Color(0xFF64748B),
                             shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(color: Colors.black26, blurRadius: 4)
+                            border: Border.all(color: Colors.white, width: 2),
+                            boxShadow: const [
+                              BoxShadow(color: Colors.black26, blurRadius: 5)
                             ],
                           ),
                           child: const Icon(Icons.electric_rickshaw,
-                              size: 20, color: Colors.white),
+                              size: 19, color: Colors.white),
                         ),
                       ],
                     ),
@@ -1099,6 +1160,14 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                 ),
               );
             }
+
+            final q = query.trim().toLowerCase();
+            final matches = q.isEmpty
+                ? <_DriverItem>[]
+                : items
+                    .where((e) => e.name.toLowerCase().contains(q))
+                    .toList();
+            final points = items.map((e) => e.point).toList();
 
             return Stack(
               children: [
@@ -1109,54 +1178,155 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                     initialZoom: 11,
                   ),
                   children: [
-                    TileLayer(
-                      urlTemplate:
-                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      userAgentPackageName: 'com.example.rickshaw',
-                    ),
+                    ...buildBaseTileLayers(isSatellite),
                     MarkerLayer(markers: markers),
                     const SimpleAttributionWidget(
-                        source: Text('OpenStreetMap contributors')),
+                        source: Text('OpenStreetMap / Esri')),
                   ],
                 ),
-                // Top active pill
+                // Search bar + results dropdown
                 Positioned(
                   top: 12,
                   left: 12,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: kCard,
-                      borderRadius: BorderRadius.circular(24),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black12, blurRadius: 10)
-                      ],
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 9,
-                          height: 9,
-                          decoration: BoxDecoration(
-                            color: docs.isNotEmpty ? Colors.green : Colors.grey,
-                            shape: BoxShape.circle,
+                  right: 12,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Container(
+                        decoration: BoxDecoration(
+                          color: kCard,
+                          borderRadius: BorderRadius.circular(16),
+                          boxShadow: const [
+                            BoxShadow(
+                                color: Colors.black12,
+                                blurRadius: 12,
+                                offset: Offset(0, 3))
+                          ],
+                        ),
+                        child: TextField(
+                          controller: searchCtrl,
+                          onChanged: (v) => setState(() => query = v),
+                          decoration: InputDecoration(
+                            hintText: 'Driver ka naam search karo...',
+                            fillColor: kCard,
+                            prefixIcon:
+                                const Icon(Icons.search, color: kPrimary),
+                            suffixIcon: query.isNotEmpty
+                                ? IconButton(
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: () => setState(() {
+                                      query = '';
+                                      searchCtrl.clear();
+                                    }),
+                                  )
+                                : null,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide.none,
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide.none,
+                            ),
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          docs.isNotEmpty
-                              ? '${docs.length} Driver Live'
-                              : 'Koi driver live nahi hai',
-                          style: const TextStyle(
-                              fontWeight: FontWeight.w700, fontSize: 13),
+                      ),
+                      if (q.isNotEmpty)
+                        Container(
+                          margin: const EdgeInsets.only(top: 6),
+                          constraints: const BoxConstraints(maxHeight: 220),
+                          decoration: BoxDecoration(
+                            color: kCard,
+                            borderRadius: BorderRadius.circular(16),
+                            boxShadow: const [
+                              BoxShadow(color: Colors.black26, blurRadius: 12)
+                            ],
+                          ),
+                          child: matches.isEmpty
+                              ? const Padding(
+                                  padding: EdgeInsets.all(14),
+                                  child: Text(
+                                    'Koi driver nahi mila',
+                                    style: TextStyle(color: kTextMuted),
+                                  ),
+                                )
+                              : ListView.separated(
+                                  shrinkWrap: true,
+                                  itemCount: matches.length,
+                                  separatorBuilder: (_, __) =>
+                                      const Divider(height: 1),
+                                  itemBuilder: (_, i) {
+                                    final m = matches[i];
+                                    return ListTile(
+                                      dense: true,
+                                      leading: Icon(
+                                        Icons.electric_rickshaw,
+                                        color: m.live ? kPrimary : kAmber,
+                                      ),
+                                      title: Text(
+                                        m.name,
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.w700),
+                                      ),
+                                      subtitle: Text(m.live
+                                          ? 'LIVE'
+                                          : 'Last seen ${timeAgoLabel(m.time)}'),
+                                      trailing:
+                                          const Icon(Icons.my_location, size: 18),
+                                      onTap: () => focusDriver(m),
+                                    );
+                                  },
+                                ),
                         ),
-                      ],
-                    ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: kCard,
+                              borderRadius: BorderRadius.circular(24),
+                              boxShadow: const [
+                                BoxShadow(
+                                    color: Colors.black12, blurRadius: 8)
+                              ],
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: liveCount > 0
+                                        ? kAccent
+                                        : Colors.grey,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 7),
+                                Text(
+                                  '$liveCount Live · ${items.length} Total',
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 12,
+                                      color: kText),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Spacer(),
+                          _MapTypeToggle(
+                            isSatellite: isSatellite,
+                            onTap: () =>
+                                setState(() => isSatellite = !isSatellite),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-                // Center on active drivers button
                 if (points.isNotEmpty)
                   Positioned(
                     right: 14,
@@ -1164,6 +1334,7 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                     child: FloatingActionButton.small(
                       backgroundColor: kCard,
                       foregroundColor: kPrimary,
+                      tooltip: 'Sabhi Drivers dikhao',
                       onPressed: () {
                         if (points.length == 1) {
                           mapController.move(points.first, 15);
@@ -1171,12 +1342,12 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                           mapController.fitCamera(
                             CameraFit.bounds(
                               bounds: LatLngBounds.fromPoints(points),
-                              padding: const EdgeInsets.all(60),
+                              padding: const EdgeInsets.all(70),
                             ),
                           );
                         }
                       },
-                      child: const Icon(Icons.my_location),
+                      child: const Icon(Icons.zoom_out_map),
                     ),
                   ),
               ],
@@ -1186,17 +1357,71 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
       );
 }
 
-class DriversListTab extends StatelessWidget {
-  const DriversListTab({super.key});
+class _MapTypeToggle extends StatelessWidget {
+  const _MapTypeToggle({required this.isSatellite, required this.onTap});
+  final bool isSatellite;
+  final VoidCallback onTap;
 
-  String lastSeen(Timestamp? t) {
-    if (t == null) return 'Abhi tak start nahi hua';
-    final d = t.toDate();
-    final diff = DateTime.now().difference(d);
-    if (diff.inMinutes < 1) return 'Abhi update hua';
-    if (diff.inMinutes < 60) return '${diff.inMinutes} min pehle';
-    if (diff.inHours < 24) return '${diff.inHours} ghante pehle';
-    return '${d.day}/${d.month}/${d.year}';
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: isSatellite ? kPrimary : kCard,
+      borderRadius: BorderRadius.circular(24),
+      elevation: 3,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                isSatellite ? Icons.map : Icons.satellite_alt,
+                size: 16,
+                color: isSatellite ? Colors.white : kPrimary,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                isSatellite ? 'Normal' : 'Satellite',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  color: isSatellite ? Colors.white : kText,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class DriversListTab extends StatefulWidget {
+  const DriversListTab({super.key});
+  @override
+  State<DriversListTab> createState() => _DriversListTabState();
+}
+
+class _DriversListTabState extends State<DriversListTab> {
+  final searchCtrl = TextEditingController();
+  Timer? _tick;
+  String query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    searchCtrl.dispose();
+    super.dispose();
   }
 
   @override
@@ -1204,7 +1429,7 @@ class DriversListTab extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Sabhi Drivers',
-            style: TextStyle(fontWeight: FontWeight.w700)),
+            style: TextStyle(fontWeight: FontWeight.w800)),
         actions: [
           IconButton(
             tooltip: 'Logout',
@@ -1231,90 +1456,224 @@ class DriversListTab extends StatelessWidget {
             );
           }
 
-          return ListView.builder(
-            padding: const EdgeInsets.all(14),
-            itemCount: docs.length,
-            itemBuilder: (_, i) {
-              final d = docs[i];
-              final data = d.data() as Map<String, dynamic>;
-              final name = (data['name'] ?? 'Driver').toString();
-              final active = data['active'] == true;
-              final time = data['time'] as Timestamp?;
-              final initial =
-                  name.isNotEmpty ? name[0].toUpperCase() : 'D';
+          int liveCount = 0;
+          for (final d in docs) {
+            final data = d.data() as Map<String, dynamic>;
+            if (isReallyLive(
+                data['active'] == true, data['time'] as Timestamp?)) {
+              liveCount++;
+            }
+          }
+          final offCount = docs.length - liveCount;
+          final q = query.trim().toLowerCase();
+          final filtered = q.isEmpty
+              ? docs
+              : docs.where((d) {
+                  final data = d.data() as Map<String, dynamic>;
+                  final name = (data['name'] ?? '').toString().toLowerCase();
+                  return name.contains(q);
+                }).toList();
 
-              return Card(
-                color: kCard,
-                elevation: 0,
-                margin: const EdgeInsets.only(bottom: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(18),
-                  side: const BorderSide(color: Color(0xFFE2E8F0)),
-                ),
-                child: ListTile(
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  leading: CircleAvatar(
-                    radius: 24,
-                    backgroundColor: active
-                        ? const Color(0xFFD7EFE5)
-                        : const Color(0xFFE2E8F0),
-                    child: Text(
-                      initial,
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        color: active ? kPrimary : kTextMuted,
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: _MiniStat(
+                        label: 'Total',
+                        value: '${docs.length}',
+                        color: kText,
                       ),
                     ),
-                  ),
-                  title: Text(name,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w700, fontSize: 16)),
-                  subtitle: Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      lastSeen(time),
-                      style: const TextStyle(color: kTextMuted, fontSize: 12),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _MiniStat(
+                        label: 'Live',
+                        value: '$liveCount',
+                        color: kPrimary,
+                      ),
                     ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _MiniStat(
+                        label: 'Offline',
+                        value: '$offCount',
+                        color: kAmber,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: TextField(
+                  controller: searchCtrl,
+                  onChanged: (v) => setState(() => query = v),
+                  decoration: InputDecoration(
+                    hintText: 'Naam se search karo...',
+                    fillColor: kCard,
+                    prefixIcon: const Icon(Icons.search, color: kPrimary),
+                    suffixIcon: query.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () => setState(() {
+                              query = '';
+                              searchCtrl.clear();
+                            }),
+                          )
+                        : null,
                   ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: active
-                              ? const Color(0xFFE8F5E9)
-                              : const Color(0xFFF1F5F9),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
+                ),
+              ),
+              Expanded(
+                child: filtered.isEmpty
+                    ? const Center(
                         child: Text(
-                          active ? 'LIVE' : 'OFF',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
-                            color: active ? kPrimary : kTextMuted,
-                          ),
+                          'Is naam ka koi driver nahi mila',
+                          style: TextStyle(color: kTextMuted),
                         ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.all(14),
+                        itemCount: filtered.length,
+                        itemBuilder: (_, i) {
+                          final d = filtered[i];
+                          final data = d.data() as Map<String, dynamic>;
+                          final name = (data['name'] ?? 'Driver').toString();
+                          final time = data['time'] as Timestamp?;
+                          final live =
+                              isReallyLive(data['active'] == true, time);
+                          final initial =
+                              name.isNotEmpty ? name[0].toUpperCase() : 'D';
+
+                          return Card(
+                            color: kCard,
+                            elevation: 0,
+                            margin: const EdgeInsets.only(bottom: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(18),
+                              side: const BorderSide(color: Color(0xFFE2E8F0)),
+                            ),
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 8),
+                              leading: CircleAvatar(
+                                radius: 24,
+                                backgroundColor: live
+                                    ? const Color(0xFFD1FAE5)
+                                    : const Color(0xFFFEF3C7),
+                                child: Text(
+                                  initial,
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w800,
+                                    color: live
+                                        ? kPrimaryDark
+                                        : const Color(0xFF92400E),
+                                  ),
+                                ),
+                              ),
+                              title: Text(name,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 16,
+                                      color: kText)),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 3),
+                                child: Text(
+                                  live
+                                      ? 'Tracking active'
+                                      : 'Last seen ${timeAgoLabel(time)}',
+                                  style: const TextStyle(
+                                      color: kTextMuted, fontSize: 12),
+                                ),
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: live
+                                          ? const Color(0xFFDCFCE7)
+                                          : const Color(0xFFFEF3C7),
+                                      borderRadius: BorderRadius.circular(20),
+                                    ),
+                                    child: Text(
+                                      live ? 'LIVE' : timeAgoLabel(time),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w800,
+                                        color: live
+                                            ? kPrimaryDark
+                                            : const Color(0xFF92400E),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  const Icon(Icons.chevron_right,
+                                      color: kTextMuted),
+                                ],
+                              ),
+                              onTap: () => Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) =>
+                                      DriverDetailPage(uid: d.id, name: name),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                      const SizedBox(width: 6),
-                      const Icon(Icons.chevron_right, color: kTextMuted),
-                    ],
-                  ),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) =>
-                          DriverDetailPage(uid: d.id, name: name),
-                    ),
-                  ),
-                ),
-              );
-            },
+              ),
+            ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _MiniStat extends StatelessWidget {
+  const _MiniStat({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w800,
+              color: color,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            style: const TextStyle(fontSize: 11, color: kTextMuted),
+          ),
+        ],
       ),
     );
   }
@@ -1331,6 +1690,7 @@ class DriverDetailPage extends StatefulWidget {
 
 class _DriverDetailPageState extends State<DriverDetailPage> {
   DateTime selectedDate = DateTime.now();
+  bool isSatellite = false;
 
   String fmtTime(int? ms) {
     if (ms == null) return '--:--';
@@ -1349,11 +1709,10 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.name,
-            style: const TextStyle(fontWeight: FontWeight.w700)),
+            style: const TextStyle(fontWeight: FontWeight.w800)),
       ),
       body: Column(
         children: [
-          // Date switcher pill
           Container(
             margin: const EdgeInsets.fromLTRB(14, 12, 14, 10),
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -1373,7 +1732,7 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
                 Text(
                   prettyDate(selectedDate),
                   style: const TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.w700),
+                      fontSize: 15, fontWeight: FontWeight.w700, color: kText),
                 ),
                 IconButton(
                   icon: const Icon(Icons.chevron_right),
@@ -1404,23 +1763,21 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
 
                 final data =
                     (s.data!.data() as Map<String, dynamic>?) ?? {};
-                final km = ((data['km'] ?? 0) as num).toDouble();
                 final rawPts = (data['points'] as List?) ?? [];
-                final pts = <LatLng>[];
-                int? firstT;
-                int? lastT;
+                final entries = <({LatLng pt, int? t})>[];
 
                 for (final p in rawPts) {
                   final m = p as Map;
                   final lat = m['lat'];
                   final lng = m['lng'];
                   if (lat is! num || lng is! num) continue;
-                  pts.add(LatLng(lat.toDouble(), lng.toDouble()));
-                  firstT ??= (m['t'] as num?)?.toInt();
-                  lastT = (m['t'] as num?)?.toInt();
+                  entries.add((
+                    pt: LatLng(lat.toDouble(), lng.toDouble()),
+                    t: (m['t'] as num?)?.toInt(),
+                  ));
                 }
 
-                if (pts.isEmpty) {
+                if (entries.isEmpty) {
                   return const Center(
                     child: Text(
                       'Is din koi route record nahi hai.',
@@ -1429,13 +1786,28 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
                   );
                 }
 
+                entries.sort((a, b) => (a.t ?? 0).compareTo(b.t ?? 0));
+                final pts = entries.map((e) => e.pt).toList();
+                final firstT = entries.first.t;
+                final lastT = entries.last.t;
+
+                double km = 0;
+                for (var i = 1; i < pts.length; i++) {
+                  final distM = Geolocator.distanceBetween(
+                    pts[i - 1].latitude,
+                    pts[i - 1].longitude,
+                    pts[i].latitude,
+                    pts[i].longitude,
+                  );
+                  if (distM < 5000) km += distM / 1000.0;
+                }
+
                 final hasMultiple = pts.length >= 2 &&
                     (pts.first.latitude != pts.last.latitude ||
                         pts.first.longitude != pts.last.longitude);
 
                 return Column(
                   children: [
-                    // Summary KPI row
                     Padding(
                       padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
                       child: Row(
@@ -1459,82 +1831,92 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
                         ],
                       ),
                     ),
-                    // Route map
                     Expanded(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(20),
-                          child: FlutterMap(
-                            key: ValueKey('$day-${pts.length}'),
-                            options: hasMultiple
-                                ? MapOptions(
-                                    initialCameraFit: CameraFit.bounds(
-                                      bounds: LatLngBounds.fromPoints(pts),
-                                      padding: const EdgeInsets.all(42),
-                                    ),
-                                  )
-                                : MapOptions(
-                                    initialCenter: pts.last,
-                                    initialZoom: 15,
-                                  ),
+                          child: Stack(
                             children: [
-                              TileLayer(
-                                urlTemplate:
-                                    'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                                userAgentPackageName: 'com.example.rickshaw',
-                              ),
-                              if (pts.length >= 2)
-                                PolylineLayer(
-                                  polylines: [
-                                    Polyline(
-                                      points: pts,
-                                      strokeWidth: 5,
-                                      color: const Color(0xFF1565C0),
-                                    ),
-                                  ],
-                                ),
-                              MarkerLayer(
-                                markers: [
-                                  Marker(
-                                    point: pts.first,
-                                    width: 36,
-                                    height: 36,
-                                    child: Container(
-                                      decoration: const BoxDecoration(
-                                        color: Colors.green,
-                                        shape: BoxShape.circle,
-                                        boxShadow: [
-                                          BoxShadow(
-                                              color: Colors.black26,
-                                              blurRadius: 4)
-                                        ],
+                              FlutterMap(
+                                key: ValueKey('$day-${pts.length}'),
+                                options: hasMultiple
+                                    ? MapOptions(
+                                        initialCameraFit: CameraFit.bounds(
+                                          bounds: LatLngBounds.fromPoints(pts),
+                                          padding: const EdgeInsets.all(42),
+                                        ),
+                                      )
+                                    : MapOptions(
+                                        initialCenter: pts.last,
+                                        initialZoom: 15,
                                       ),
-                                      child: const Icon(Icons.flag,
-                                          color: Colors.white, size: 20),
+                                children: [
+                                  ...buildBaseTileLayers(isSatellite),
+                                  if (pts.length >= 2)
+                                    PolylineLayer(
+                                      polylines: [
+                                        Polyline(
+                                          points: pts,
+                                          strokeWidth: 5,
+                                          color: isSatellite
+                                              ? const Color(0xFF38BDF8)
+                                              : const Color(0xFF1D4ED8),
+                                        ),
+                                      ],
                                     ),
-                                  ),
-                                  Marker(
-                                    point: pts.last,
-                                    width: 38,
-                                    height: 38,
-                                    child: Container(
-                                      decoration: const BoxDecoration(
-                                        color: kDanger,
-                                        shape: BoxShape.circle,
-                                        boxShadow: [
-                                          BoxShadow(
-                                              color: Colors.black26,
-                                              blurRadius: 4)
-                                        ],
+                                  MarkerLayer(
+                                    markers: [
+                                      Marker(
+                                        point: pts.first,
+                                        width: 36,
+                                        height: 36,
+                                        child: Container(
+                                          decoration: const BoxDecoration(
+                                            color: kAccent,
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                  color: Colors.black26,
+                                                  blurRadius: 4)
+                                            ],
+                                          ),
+                                          child: const Icon(Icons.flag,
+                                              color: Colors.white, size: 20),
+                                        ),
                                       ),
-                                      child: const Icon(
-                                          Icons.electric_rickshaw,
-                                          color: Colors.white,
-                                          size: 20),
-                                    ),
+                                      Marker(
+                                        point: pts.last,
+                                        width: 38,
+                                        height: 38,
+                                        child: Container(
+                                          decoration: const BoxDecoration(
+                                            color: kDanger,
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                  color: Colors.black26,
+                                                  blurRadius: 4)
+                                            ],
+                                          ),
+                                          child: const Icon(
+                                              Icons.electric_rickshaw,
+                                              color: Colors.white,
+                                              size: 20),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ],
+                              ),
+                              Positioned(
+                                top: 10,
+                                right: 10,
+                                child: _MapTypeToggle(
+                                  isSatellite: isSatellite,
+                                  onTap: () => setState(
+                                      () => isSatellite = !isSatellite),
+                                ),
                               ),
                             ],
                           ),
@@ -1596,7 +1978,7 @@ class _KpiCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
-                    color: highlight ? Colors.white : Colors.black87,
+                    color: highlight ? Colors.white : kText,
                   ),
                 ),
               ],
