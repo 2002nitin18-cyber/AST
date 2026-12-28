@@ -113,7 +113,9 @@ Future<void> initBackgroundService() async {
 @pragma('vm:entry-point')
 void onStart(ServiceInstance service) async {
   DartPluginRegistrant.ensureInitialized();
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  try {
+    await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  } catch (_) {}
 
   final user = FirebaseAuth.instance.currentUser;
   if (user == null) {
@@ -130,10 +132,7 @@ void onStart(ServiceInstance service) async {
       await service.stopSelf();
       return;
     }
-  } catch (_) {
-    await service.stopSelf();
-    return;
-  }
+  } catch (_) {}
 
   final fdb = FirebaseFirestore.instance;
   final doc = fdb.doc('drivers/${user.uid}');
@@ -146,68 +145,86 @@ void onStart(ServiceInstance service) async {
   DateTime? lastDocWrite;
 
   Future<void> savePos(Position pos) async {
-    final now = DateTime.now();
-    final day = todayKey(now);
+    try {
+      final now = DateTime.now();
+      final day = todayKey(now);
 
-    if (lastDocWrite == null ||
-        now.difference(lastDocWrite!).inSeconds >= 8) {
-      lastDocWrite = now;
-      await doc.set({
-        'name': driverName,
-        'active': true,
-        'lat': pos.latitude,
-        'lng': pos.longitude,
-        'time': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    }
+      if (lastDocWrite == null ||
+          now.difference(lastDocWrite!).inSeconds >= 20) {
+        lastDocWrite = now;
+        await doc.set({
+          'name': driverName,
+          'active': true,
+          'lat': pos.latitude,
+          'lng': pos.longitude,
+          'time': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      }
 
-    double distM = 0;
-    if (lastLat != null && lastLng != null) {
-      distM = Geolocator.distanceBetween(
-          lastLat!, lastLng!, pos.latitude, pos.longitude);
-    }
+      double distM = 0;
+      if (lastLat != null && lastLng != null) {
+        distM = Geolocator.distanceBetween(
+            lastLat!, lastLng!, pos.latitude, pos.longitude);
+      }
 
-    if (lastLat == null || distM >= 35) {
-      lastLat = pos.latitude;
-      lastLng = pos.longitude;
-      await doc.collection('days').doc(day).set({
-        'name': driverName,
-        'date': day,
-        'points': FieldValue.arrayUnion([
-          {
-            'lat': pos.latitude,
-            'lng': pos.longitude,
-            't': now.millisecondsSinceEpoch,
-          }
-        ]),
-      }, SetOptions(merge: true));
+      if (lastLat == null || distM >= 50) {
+        lastLat = pos.latitude;
+        lastLng = pos.longitude;
+        await doc.collection('days').doc(day).set({
+          'name': driverName,
+          'date': day,
+          'points': FieldValue.arrayUnion([
+            {
+              'lat': pos.latitude,
+              'lng': pos.longitude,
+              't': now.millisecondsSinceEpoch,
+            }
+          ]),
+        }, SetOptions(merge: true));
+      }
+    } catch (_) {
+      // Network/GPS hiccup should never crash the background service.
     }
   }
 
   StreamSubscription<Position>? sub;
+  Timer? heartbeat;
 
   service.on('stop').listen((_) async {
+    heartbeat?.cancel();
     await sub?.cancel();
-    await doc.set({'active': false}, SetOptions(merge: true));
+    try {
+      await doc.set({'active': false}, SetOptions(merge: true));
+    } catch (_) {}
     await service.stopSelf();
   });
 
-  try {
-    final first = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        timeLimit: Duration(seconds: 15),
-      ),
-    );
-    await savePos(first);
-  } catch (_) {}
+  Future<void> fetchOnce() async {
+    try {
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 15),
+        ),
+      );
+      await savePos(pos);
+    } catch (_) {}
+  }
+
+  await fetchOnce();
 
   sub = Geolocator.getPositionStream(
     locationSettings: const LocationSettings(
       accuracy: LocationAccuracy.high,
-      distanceFilter: 20,
+      distanceFilter: 25,
     ),
-  ).listen(savePos, onError: (_) {});
+  ).listen(
+    (pos) => savePos(pos),
+    onError: (_) {},
+  );
+
+  // Backup heartbeat every 60s so tracking survives GPS hiccups/Doze mode.
+  heartbeat = Timer.periodic(const Duration(seconds: 60), (_) => fetchOnce());
 }
 
 Future<void> main() async {
@@ -301,12 +318,6 @@ class LoadingScreen extends StatelessWidget {
                     end: Alignment.bottomRight,
                   ),
                   borderRadius: BorderRadius.circular(22),
-                  boxShadow: const [
-                    BoxShadow(
-                        color: Color(0x330A6B4B),
-                        blurRadius: 16,
-                        offset: Offset(0, 6)),
-                  ],
                 ),
                 child: const Icon(Icons.electric_rickshaw,
                     color: Colors.white, size: 38),
@@ -748,7 +759,7 @@ class _DriverPageState extends State<DriverPage> {
     sub = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.high,
-        distanceFilter: 20,
+        distanceFilter: 25,
       ),
     ).listen(
       (pos) => doc.set({
@@ -943,13 +954,7 @@ class _OwnerShellState extends State<OwnerShell> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: IndexedStack(
-        index: tab,
-        children: const [
-          OwnerMapTab(),
-          DriversListTab(),
-        ],
-      ),
+      body: tab == 0 ? const OwnerMapTab() : const DriversListTab(),
       bottomNavigationBar: NavigationBar(
         selectedIndex: tab,
         onDestinationSelected: (i) => setState(() => tab = i),
@@ -1085,8 +1090,8 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
               markers.add(
                 Marker(
                   point: pt,
-                  width: 156,
-                  height: 78,
+                  width: 152,
+                  height: 70,
                   child: GestureDetector(
                     onTap: () => openDetail(d.id, name),
                     child: Column(
@@ -1094,35 +1099,29 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                       children: [
                         Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 9, vertical: 4),
+                              horizontal: 8, vertical: 3),
                           decoration: BoxDecoration(
                             color: Colors.white,
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(10),
                             border: Border.all(
                               color: live
-                                  ? const Color(0x9910B981)
-                                  : const Color(0x99D97706),
-                              width: 1.4,
+                                  ? const Color(0xFF10B981)
+                                  : const Color(0xFFD97706),
+                              width: 1.3,
                             ),
-                            boxShadow: const [
-                              BoxShadow(
-                                  color: Colors.black26,
-                                  blurRadius: 6,
-                                  offset: Offset(0, 2))
-                            ],
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Container(
-                                width: 7,
-                                height: 7,
+                                width: 6,
+                                height: 6,
                                 decoration: BoxDecoration(
                                   color: badgeColor,
                                   shape: BoxShape.circle,
                                 ),
                               ),
-                              const SizedBox(width: 5),
+                              const SizedBox(width: 4),
                               Flexible(
                                 child: Text(
                                   '$name · $statusText',
@@ -1132,7 +1131,7 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                                     color: live
                                         ? kPrimaryDark
                                         : const Color(0xFF92400E),
-                                    fontSize: 11,
+                                    fontSize: 10.5,
                                     fontWeight: FontWeight.w800,
                                   ),
                                 ),
@@ -1140,19 +1139,16 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 3),
+                        const SizedBox(height: 2),
                         Container(
-                          padding: const EdgeInsets.all(6),
+                          padding: const EdgeInsets.all(5),
                           decoration: BoxDecoration(
                             color: live ? kPrimary : const Color(0xFF64748B),
                             shape: BoxShape.circle,
-                            border: Border.all(color: Colors.white, width: 2),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black26, blurRadius: 5)
-                            ],
+                            border: Border.all(color: Colors.white, width: 1.8),
                           ),
                           child: const Icon(Icons.electric_rickshaw,
-                              size: 19, color: Colors.white),
+                              size: 18, color: Colors.white),
                         ),
                       ],
                     ),
@@ -1184,7 +1180,6 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                         source: Text('OpenStreetMap / Esri')),
                   ],
                 ),
-                // Search bar + results dropdown
                 Positioned(
                   top: 12,
                   left: 12,
@@ -1192,17 +1187,10 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Container(
-                        decoration: BoxDecoration(
-                          color: kCard,
-                          borderRadius: BorderRadius.circular(16),
-                          boxShadow: const [
-                            BoxShadow(
-                                color: Colors.black12,
-                                blurRadius: 12,
-                                offset: Offset(0, 3))
-                          ],
-                        ),
+                      Material(
+                        color: kCard,
+                        elevation: 2,
+                        borderRadius: BorderRadius.circular(16),
                         child: TextField(
                           controller: searchCtrl,
                           onChanged: (v) => setState(() => query = v),
@@ -1238,9 +1226,7 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                           decoration: BoxDecoration(
                             color: kCard,
                             borderRadius: BorderRadius.circular(16),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black26, blurRadius: 12)
-                            ],
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
                           ),
                           child: matches.isEmpty
                               ? const Padding(
@@ -1271,8 +1257,8 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                                       subtitle: Text(m.live
                                           ? 'LIVE'
                                           : 'Last seen ${timeAgoLabel(m.time)}'),
-                                      trailing:
-                                          const Icon(Icons.my_location, size: 18),
+                                      trailing: const Icon(Icons.my_location,
+                                          size: 18),
                                       onTap: () => focusDriver(m),
                                     );
                                   },
@@ -1287,10 +1273,8 @@ class _OwnerMapTabState extends State<OwnerMapTab> {
                             decoration: BoxDecoration(
                               color: kCard,
                               borderRadius: BorderRadius.circular(24),
-                              boxShadow: const [
-                                BoxShadow(
-                                    color: Colors.black12, blurRadius: 8)
-                              ],
+                              border:
+                                  Border.all(color: const Color(0xFFE2E8F0)),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
@@ -1367,7 +1351,7 @@ class _MapTypeToggle extends StatelessWidget {
     return Material(
       color: isSatellite ? kPrimary : kCard,
       borderRadius: BorderRadius.circular(24),
-      elevation: 3,
+      elevation: 2,
       child: InkWell(
         borderRadius: BorderRadius.circular(24),
         onTap: onTap,
@@ -1406,6 +1390,8 @@ class DriversListTab extends StatefulWidget {
 
 class _DriversListTabState extends State<DriversListTab> {
   final searchCtrl = TextEditingController();
+  late final Stream<QuerySnapshot> driversStream =
+      db.collection('drivers').snapshots();
   Timer? _tick;
   String query = '';
 
@@ -1439,7 +1425,7 @@ class _DriversListTabState extends State<DriversListTab> {
         ],
       ),
       body: StreamBuilder<QuerySnapshot>(
-        stream: db.collection('drivers').snapshots(),
+        stream: driversStream,
         builder: (_, s) {
           if (s.hasError) {
             return const Center(child: Text('Data nahi mila'));
@@ -1691,6 +1677,20 @@ class DriverDetailPage extends StatefulWidget {
 class _DriverDetailPageState extends State<DriverDetailPage> {
   DateTime selectedDate = DateTime.now();
   bool isSatellite = false;
+  late String _dayKey;
+  late Stream<DocumentSnapshot> _dayStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _setDate(DateTime.now());
+  }
+
+  void _setDate(DateTime d) {
+    selectedDate = d;
+    _dayKey = todayKey(d);
+    _dayStream = db.doc('drivers/${widget.uid}/days/$_dayKey').snapshots();
+  }
 
   String fmtTime(int? ms) {
     if (ms == null) return '--:--';
@@ -1702,9 +1702,7 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
 
   @override
   Widget build(BuildContext context) {
-    final day = todayKey(selectedDate);
-    final isToday = day == todayKey();
-    final dayStream = db.doc('drivers/${widget.uid}/days/$day').snapshots();
+    final isToday = _dayKey == todayKey();
 
     return Scaffold(
       appBar: AppBar(
@@ -1726,8 +1724,8 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
               children: [
                 IconButton(
                   icon: const Icon(Icons.chevron_left),
-                  onPressed: () => setState(() => selectedDate =
-                      selectedDate.subtract(const Duration(days: 1))),
+                  onPressed: () => setState(() =>
+                      _setDate(selectedDate.subtract(const Duration(days: 1)))),
                 ),
                 Text(
                   prettyDate(selectedDate),
@@ -1738,15 +1736,15 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
                   icon: const Icon(Icons.chevron_right),
                   onPressed: isToday
                       ? null
-                      : () => setState(() => selectedDate =
-                          selectedDate.add(const Duration(days: 1))),
+                      : () => setState(() =>
+                          _setDate(selectedDate.add(const Duration(days: 1)))),
                 ),
               ],
             ),
           ),
           Expanded(
             child: StreamBuilder<DocumentSnapshot>(
-              stream: dayStream,
+              stream: _dayStream,
               builder: (_, s) {
                 if (s.hasError) {
                   return const Center(child: Text('Data nahi mila'));
@@ -1839,7 +1837,7 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
                           child: Stack(
                             children: [
                               FlutterMap(
-                                key: ValueKey('$day-${pts.length}'),
+                                key: ValueKey(_dayKey),
                                 options: hasMultiple
                                     ? MapOptions(
                                         initialCameraFit: CameraFit.bounds(
@@ -1869,40 +1867,30 @@ class _DriverDetailPageState extends State<DriverDetailPage> {
                                     markers: [
                                       Marker(
                                         point: pts.first,
-                                        width: 36,
-                                        height: 36,
+                                        width: 34,
+                                        height: 34,
                                         child: Container(
                                           decoration: const BoxDecoration(
                                             color: kAccent,
                                             shape: BoxShape.circle,
-                                            boxShadow: [
-                                              BoxShadow(
-                                                  color: Colors.black26,
-                                                  blurRadius: 4)
-                                            ],
                                           ),
                                           child: const Icon(Icons.flag,
-                                              color: Colors.white, size: 20),
+                                              color: Colors.white, size: 19),
                                         ),
                                       ),
                                       Marker(
                                         point: pts.last,
-                                        width: 38,
-                                        height: 38,
+                                        width: 36,
+                                        height: 36,
                                         child: Container(
                                           decoration: const BoxDecoration(
                                             color: kDanger,
                                             shape: BoxShape.circle,
-                                            boxShadow: [
-                                              BoxShadow(
-                                                  color: Colors.black26,
-                                                  blurRadius: 4)
-                                            ],
                                           ),
                                           child: const Icon(
                                               Icons.electric_rickshaw,
                                               color: Colors.white,
-                                              size: 20),
+                                              size: 19),
                                         ),
                                       ),
                                     ],
